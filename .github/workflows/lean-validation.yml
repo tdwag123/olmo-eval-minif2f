@@ -1,0 +1,112 @@
+name: Validate miniF2F
+
+on:
+  push:
+    branches: [validate-minif2f-20261129]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Checks (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v7
+      - name: Lint and format
+        if: matrix.python == '3.12'
+        run: |
+          uv run --frozen --no-group vllm ruff check src/ tests/
+          uv run --frozen --no-group vllm ruff format --check src/ tests/
+          bash scripts/check_file_sizes.sh
+      - name: Type check
+        if: matrix.python == '3.12'
+        run: uv run --frozen --no-group vllm --extra clients --extra litellm --extra agents ty check src/
+      - name: Unit tests
+        run: uv run --frozen --no-group vllm pytest tests/ --ignore=tests/integration/ -q --junitxml=unit-results.xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: unit-results-${{ matrix.python }}
+          path: unit-results.xml
+          retention-days: 7
+
+  lean-image:
+    name: Self-contained Lean image and replay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v7
+      - name: Record source and prepare runner space
+        run: |
+          mkdir -p lean-validation
+          git rev-parse HEAD > lean-validation/validation-commit.txt
+          git rev-parse HEAD^ > lean-validation/feature-commit.txt
+          df -h
+          # These are unused preinstalled SDKs on this disposable hosted runner.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+          df -h
+      - name: Build the repository Dockerfile
+        run: |
+          docker build --platform linux/amd64 --progress=plain \
+            -t olmo-eval-lean:4.36.0 \
+            --metadata-file lean-validation/build-metadata.json \
+            --output type=image,compression=zstd,compression-level=3,oci-mediatypes=true \
+            scripts/lean 2>&1 | tee lean-validation/build.log
+          docker image inspect olmo-eval-lean:4.36.0 > lean-validation/base-image.json
+          docker run --rm --network none --read-only --cap-drop ALL \
+            olmo-eval-lean:4.36.0 lean --version
+          df -h
+      - name: Test file staging, comparator, cache and deadlines
+        run: |
+          unset OLMO_EVAL_LEAN_TEST_HARNESS
+          uv run --frozen --no-default-groups --extra sandbox --with pytest==9.2.0 \
+            pytest tests/integration/test_minif2f_sandbox.py -v -rA \
+            --junitxml=lean-validation/integration-results.xml \
+            2>&1 | tee lean-validation/integration.log
+      - name: Prepare the self-contained replay harness
+        run: |
+          uv run --frozen --no-default-groups --extra sandbox \
+            python ci/minif2f/validate_replay.py prepare
+      - name: Rescore a hand-written full-Mathlib proof through the runner
+        run: |
+          uv run --frozen --no-default-groups --extra sandbox \
+            olmo-eval run -m hand-written-lean-fixture -t minif2f -o limit=1 \
+            --harness-config lean-validation/harness.yaml --no-upload \
+            --output-dir lean-validation/results \
+            2>&1 | tee lean-validation/replay.log
+          uv run --frozen --no-default-groups --extra sandbox \
+            python ci/minif2f/validate_replay.py verify
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: lean-image-validation
+          path: lean-validation/
+          retention-days: 7
